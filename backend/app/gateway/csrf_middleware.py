@@ -6,7 +6,7 @@ State-changing operations require CSRF protection.
 
 import os
 import secrets
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from urllib.parse import urlsplit
 
 from fastapi import Request, Response
@@ -147,9 +147,9 @@ def _first_header_value(value: str | None) -> str | None:
     return first or None
 
 
-def _forwarded_param(request: Request, name: str) -> str | None:
+def _forwarded_param_from_headers(headers: Mapping[str, str], name: str) -> str | None:
     """Extract a parameter from the first RFC 7239 Forwarded header entry."""
-    forwarded = _first_header_value(request.headers.get("forwarded"))
+    forwarded = _first_header_value(headers.get("forwarded"))
     if not forwarded:
         return None
 
@@ -158,6 +158,26 @@ def _forwarded_param(request: Request, name: str) -> str | None:
         if sep and key.lower() == name:
             return value.strip().strip('"') or None
     return None
+
+
+def _forwarded_host_with_port(headers: Mapping[str, str], fallback_netloc: str | None = None) -> str | None:
+    """Resolve the target host[:port] from Forwarded, X-Forwarded-Host/Port, or Host."""
+    host = _forwarded_param_from_headers(headers, "host") or _first_header_value(headers.get("x-forwarded-host")) or headers.get("host") or fallback_netloc
+    if not host:
+        return None
+    host = host.strip()
+    if not host:
+        return None
+
+    forwarded_port = _first_header_value(headers.get("x-forwarded-port"))
+    if forwarded_port and ":" not in host.rsplit("]", 1)[-1]:
+        host = f"{host}:{forwarded_port}"
+    return host
+
+
+def _forwarded_param(request: Request, name: str) -> str | None:
+    """Extract a parameter from the first RFC 7239 Forwarded header entry."""
+    return _forwarded_param_from_headers(request.headers, name)
 
 
 def _request_scheme(request: Request) -> str:
@@ -169,12 +189,9 @@ def _request_scheme(request: Request) -> str:
 def _request_origin(request: Request) -> str | None:
     """Build the origin for the URL the browser is targeting."""
     scheme = _request_scheme(request)
-    host = _forwarded_param(request, "host") or _first_header_value(request.headers.get("x-forwarded-host")) or request.headers.get("host") or request.url.netloc
-
-    forwarded_port = _first_header_value(request.headers.get("x-forwarded-port"))
-    if forwarded_port and ":" not in host.rsplit("]", 1)[-1]:
-        host = f"{host}:{forwarded_port}"
-
+    host = _forwarded_host_with_port(request.headers, request.url.netloc)
+    if host is None:
+        return None
     return _normalize_origin(f"{scheme}://{host}")
 
 

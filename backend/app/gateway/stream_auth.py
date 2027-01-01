@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from fastapi import WebSocket
 
 from app.gateway.authz import resolve_route_permissions
-from app.gateway.csrf_middleware import _first_header_value, _normalize_origin, get_configured_cors_origins
+from app.gateway.csrf_middleware import _forwarded_host_with_port, _normalize_origin, get_configured_cors_origins
 
 if TYPE_CHECKING:
     from types import SimpleNamespace
@@ -56,8 +56,13 @@ def _ws_origin_allowed(websocket: WebSocket) -> bool:
     if normalized in get_configured_cors_origins():
         return True
 
-    target_host = _first_header_value(websocket.headers.get("x-forwarded-host")) or websocket.headers.get("host")
-    return target_host is not None and normalized.split("://", 1)[-1] == target_host.strip().lower()
+    url = getattr(websocket, "url", None)
+    target_host = _forwarded_host_with_port(websocket.headers, getattr(url, "netloc", None))
+    if target_host is None:
+        return False
+
+    origin_scheme = normalized.split("://", 1)[0]
+    return _normalize_origin(f"{origin_scheme}://{target_host}") == normalized
 
 
 async def authorize_owned_thread_stream(websocket: WebSocket, thread_id: str, *, required_permission: str) -> User | SimpleNamespace | None:

@@ -370,6 +370,125 @@ def test_ws_origin_allowed_honors_forwarded_host():
     assert stream_auth._ws_origin_allowed(ws) is True
 
 
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        pytest.param(
+            {
+                "origin": "https://app.example.com",
+                "host": "gateway.internal",
+                "forwarded": "proto=https;host=app.example.com",
+            },
+            True,
+            id="rfc-forwarded-host",
+        ),
+        pytest.param(
+            {
+                "origin": "https://app.example.com:8443",
+                "host": "gateway.internal",
+                "forwarded": 'for=192.0.2.60;proto=https;host="app.example.com:8443"',
+            },
+            True,
+            id="rfc-forwarded-quoted-host-port",
+        ),
+        pytest.param(
+            {
+                "origin": "https://app.example.com:8443",
+                "host": "gateway.internal",
+                "x-forwarded-proto": "https",
+                "x-forwarded-host": "app.example.com",
+                "x-forwarded-port": "8443",
+            },
+            True,
+            id="x-forwarded-port-match",
+        ),
+        pytest.param(
+            {
+                "origin": "https://app.example.com",
+                "host": "gateway.internal",
+                "x-forwarded-proto": "https",
+                "x-forwarded-host": "app.example.com",
+                "x-forwarded-port": "8443",
+            },
+            False,
+            id="x-forwarded-port-mismatch",
+        ),
+        pytest.param(
+            {
+                "origin": "https://app.example.com:443",
+                "host": "app.example.com",
+            },
+            True,
+            id="origin-explicit-https-default-port",
+        ),
+        pytest.param(
+            {
+                "origin": "https://app.example.com",
+                "host": "gateway.internal",
+                "x-forwarded-host": "app.example.com:443",
+            },
+            True,
+            id="forwarded-host-explicit-https-default-port",
+        ),
+        pytest.param(
+            {
+                "origin": "http://app.example.com",
+                "host": "gateway.internal",
+                "x-forwarded-host": "app.example.com:80",
+            },
+            True,
+            id="forwarded-host-explicit-http-default-port",
+        ),
+        pytest.param(
+            {
+                "origin": "https://[::1]",
+                "host": "[::1]:443",
+            },
+            True,
+            id="ipv6-explicit-https-default-port",
+        ),
+        pytest.param(
+            {
+                "origin": "http://app.example.com:443",
+                "host": "app.example.com",
+            },
+            False,
+            id="http-origin-non-default-443-port",
+        ),
+        pytest.param(
+            {
+                "origin": "https://app.example.com",
+                "host": "app.example.com",
+                "x-forwarded-host": "user@app.example.com",
+            },
+            False,
+            id="malformed-forwarded-host-userinfo",
+        ),
+        pytest.param(
+            {
+                "origin": "https://app.example.com",
+                "host": "app.example.com",
+                "x-forwarded-host": "app.example.com:notaport",
+            },
+            False,
+            id="malformed-forwarded-host-port",
+        ),
+        pytest.param(
+            {
+                "origin": "https://app.example.com",
+                "host": "app.example.com",
+                "x-forwarded-host": "app.example.com",
+                "x-forwarded-port": "notaport",
+            },
+            False,
+            id="malformed-forwarded-port",
+        ),
+    ],
+)
+def test_ws_origin_allowed_proxy_headers_and_default_ports(headers: dict[str, str], expected: bool):
+    assert stream_auth._ws_origin_allowed(_FakeWebSocket(headers)) is expected
+
+
 def test_browser_frames_dirname_shared_between_tools_and_scanner():
     """The screenshots dir name must stay identical in the writer and the scanner.
 
