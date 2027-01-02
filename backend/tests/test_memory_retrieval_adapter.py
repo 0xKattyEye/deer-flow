@@ -740,3 +740,75 @@ def test_fts5_search_falls_back_to_substring_when_the_index_raises(tmp_path: Pat
         assert [fact["id"] for fact in results] == [fact_id]
     finally:
         manager.close()
+
+
+def test_engine_applies_time_decay_to_naive_iso_created_at() -> None:
+    engine = FTS5Retrieval()
+    try:
+        assert engine._compute_final_score(1.0, 0.5, "2020-01-01T00:00:00") == pytest.approx(engine._compute_final_score(1.0, 0.5, "2020-01-01T00:00:00Z"))
+        assert engine._compute_final_score(1.0, 0.5, "2020-01-01T00:00:00") < engine._compute_final_score(1.0, 0.5, "2099-01-01T00:00:00")
+    finally:
+        engine.close()
+
+
+def test_engine_handles_supplementary_plane_cjk_without_jieba(monkeypatch: pytest.MonkeyPatch) -> None:
+    import deerflow.agents.memory.backends.deermem.deermem.core.retrieval as retrieval_module
+
+    monkeypatch.setattr(retrieval_module, "_jieba_available", False)
+    engine = FTS5Retrieval()
+    try:
+        # Extension B Han ideographs (U+20000..U+2FA1F), matching word_runs.is_cjk_char.
+        engine.index_fact("ext-b", "東京𠮷野家午餐偏好")
+        assert [item["id"] for item in engine.search("𠮷")] == ["ext-b"]
+        assert [item["id"] for item in engine.search("𠮷野")] == ["ext-b"]
+        assert [item["id"] for item in engine.search("京𠮷")] == ["ext-b"]
+    finally:
+        engine.close()
+
+
+def test_rebuild_from_facts_defaults_none_confidence_to_half() -> None:
+    engine = FTS5Retrieval()
+    try:
+        engine.rebuild_from_facts([{"id": "f1", "content": "Python preference", "confidence": None}])
+        results = engine.search("Python", top_k=5)
+        assert len(results) == 1
+        assert results[0]["confidence"] == 0.5
+    finally:
+        engine.close()
+
+
+def test_adapter_multi_scope_search_batches_into_single_fts5_query() -> None:
+    adapter = FTS5RetrievalAdapter()
+    scopes = [
+        {"userId": "alice", "agentName": "__default__"},
+        {"userId": "alice", "agentName": "agent-a"},
+        {"userId": "alice", "agentName": "agent-b"},
+    ]
+    match_queries: list[str] = []
+
+    class RecordingConn:
+        def __init__(self, inner) -> None:
+            self._inner = inner
+
+        def execute(self, sql: str, params=()):
+            if "MATCH" in sql:
+                match_queries.append(sql)
+            return self._inner.execute(sql, params)
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+    try:
+        for idx, scope in enumerate(scopes):
+            adapter.upsert({**_fact(f"shared-{idx}", f"Python deployment note {idx}"), "confidence": 0.9 - idx * 0.1}, scope=scope, path="")
+        original_conn = adapter._engine._conn
+        adapter._engine._conn = RecordingConn(original_conn)  # type: ignore[assignment]
+        try:
+            results = adapter.search("Python", scopes=scopes, top_k=10, mode="fts5", filters=None)
+        finally:
+            adapter._engine._conn = original_conn
+
+        assert len(match_queries) == 1
+        assert [row["fact"]["id"] for row in results] == ["shared-0", "shared-1", "shared-2"]
+    finally:
+        adapter.close()

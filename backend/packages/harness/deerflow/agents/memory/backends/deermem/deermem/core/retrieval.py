@@ -56,7 +56,9 @@ except ImportError:
 
 
 # Capturing group so ``re.split`` keeps the CJK runs it separates on.
-_CJK_RUN_RE = re.compile(r"([\u3400-\u4dbf\u4e00-\u9fff]+)")
+# Covers BMP (U+3400..U+4DBF, U+4E00..U+9FFF) and Supplementary Ideographic Plane
+# / Extension B-F Han ideographs (U+20000..U+2FA1F), matching word_runs.is_cjk_char.
+_CJK_RUN_RE = re.compile(r"([\u3400-\u4dbf\u4e00-\u9fff\U00020000-\U0002fa1f]+)")
 
 
 def _tokenize(text: str) -> list[str]:
@@ -179,6 +181,29 @@ def _build_fallback_query(query: str) -> str:
     # Quote each token so punctuation in natural-language input cannot become
     # an FTS5 operator or syntax error.
     return " OR ".join(_quote_fallback_token(token) for token in tokens)
+
+
+def _compute_time_decay(
+    created_at: str,
+    now: datetime,
+    decay_cache: dict[str, tuple[float, int]] | None = None,
+) -> tuple[float, int]:
+    """Return ``(time_decay, age_days)`` for *created_at*, or ``(-1.0, -1)`` if unparseable."""
+    if decay_cache is not None and isinstance(created_at, str):
+        cached = decay_cache.get(created_at)
+        if cached is not None:
+            return cached
+    try:
+        dt = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        age_days = (now - dt).days
+        result = (1.0 if age_days < 30 else math.exp(-0.01 * (age_days - 30)), age_days)
+    except (AttributeError, ValueError, TypeError):
+        result = (-1.0, -1)  # sentinel for "unparseable" → skipped decay
+    if decay_cache is not None and isinstance(created_at, str):
+        decay_cache[created_at] = result
+    return result
 
 
 # ── Core retrieval engine ─────────────────────────────────────────────
@@ -369,7 +394,7 @@ class FTS5Retrieval:
         with self._lock:
             conn = self._conn
             try:
-                conn.execute("BEGIN")
+                conn.execute("BEGIN IMMEDIATE")
                 conn.execute("DELETE FROM memory_fts")
                 for fact in facts:
                     fact_id = fact.get("id", "")
@@ -377,6 +402,7 @@ class FTS5Retrieval:
                     if not fact_id or not isinstance(content, str) or not content:
                         continue
                     now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+                    confidence = fact.get("confidence")
                     conn.execute(
                         """
                         INSERT INTO memory_fts(
@@ -392,7 +418,7 @@ class FTS5Retrieval:
                             scope_user or "",
                             scope_agent or "",
                             fact.get("createdAt") or now,
-                            fact.get("confidence", 0.5),
+                            0.5 if confidence is None else float(confidence),
                             fact.get("source"),
                             json.dumps(fact, ensure_ascii=False, default=str),
                         ),
@@ -410,6 +436,7 @@ class FTS5Retrieval:
         *,
         scope_user: str | None = None,
         scope_agent: str | None = None,
+        scopes: list[tuple[str | None, str | None]] | None = None,
         category: str | None = None,
         top_k: int = 5,
     ) -> list[dict[str, Any]]:
@@ -430,7 +457,7 @@ class FTS5Retrieval:
         import time
 
         _t0 = time.perf_counter()
-        if not query or not query.strip() or top_k <= 0:
+        if not query or not query.strip() or top_k <= 0 or (scopes is not None and not scopes):
             logger.debug("FTS5Retrieval.search: skipped (empty/invalid) query=%r top_k=%d", query, top_k)
             return []
 
@@ -456,7 +483,7 @@ class FTS5Retrieval:
 
         # Try search
         try:
-            results = self._execute_search(fts5_query, scope_user, scope_agent, category, top_k)
+            results = self._execute_search(fts5_query, scope_user, scope_agent, category, top_k, scopes=scopes)
         except sqlite3.OperationalError as e:
             # A missing schema column is ambiguous on an advanced query: SQLite
             # reports an unknown field filter (``notes.category:alpha``) the same
@@ -472,7 +499,7 @@ class FTS5Retrieval:
                 missing,
                 fallback,
             )
-            results = self._execute_search(fallback, scope_user, scope_agent, category, top_k)
+            results = self._execute_search(fallback, scope_user, scope_agent, category, top_k, scopes=scopes)
             if results is None:
                 return []
             return results
@@ -490,7 +517,7 @@ class FTS5Retrieval:
             fallback = _build_fallback_query(query)
             if fallback and fallback != fts5_query:
                 logger.debug("FTS5Retrieval.search: advanced syntax failed, retrying with tokenized fts5_query=%r", fallback)
-                results = self._execute_search(fallback, scope_user, scope_agent, category, top_k)
+                results = self._execute_search(fallback, scope_user, scope_agent, category, top_k, scopes=scopes)
                 if results is not None:
                     logger.debug(
                         "FTS5Retrieval.search: tokenized fallback returned %d results in %.1fms",
@@ -512,6 +539,8 @@ class FTS5Retrieval:
         scope_agent: str | None,
         category: str | None,
         top_k: int,
+        *,
+        scopes: list[tuple[str | None, str | None]] | None = None,
     ) -> list[dict[str, Any]] | None:
         """Execute FTS5 query. Return None on syntax error; other SQLite errors propagate.
 
@@ -528,45 +557,101 @@ class FTS5Retrieval:
         conditions = ["memory_fts MATCH ?"]
         params: list[Any] = [fts5_query]
 
-        if scope_user:
-            conditions.append("scope_user = ?")
-            params.append(scope_user)
-        if scope_agent:
-            conditions.append("scope_agent = ?")
-            params.append(scope_agent)
+        if scopes is not None:
+            unique_scopes = list(dict.fromkeys(scopes))
+            if not unique_scopes:
+                return []
+            scope_predicates: list[str] = []
+            for s_user, s_agent in unique_scopes:
+                if s_user:
+                    scope_predicates.append("scope_user = ?")
+                    params.append(s_user)
+                else:
+                    scope_predicates.append("scope_user = ''")
+                if s_agent:
+                    scope_predicates.append("scope_agent = ?")
+                    params.append(s_agent)
+                else:
+                    scope_predicates.append("scope_agent = ''")
+            conditions.append("(" + " OR ".join(f"({' AND '.join(scope_predicates[i : i + 2])})" for i in range(0, len(scope_predicates), 2)) + ")")
+        else:
+            if scope_user:
+                conditions.append("scope_user = ?")
+                params.append(scope_user)
+            if scope_agent:
+                conditions.append("scope_agent = ?")
+                params.append(scope_agent)
         if category:
             conditions.append("category = ?")
             params.append(category)
 
         where_clause = " AND ".join(conditions)
 
-        # Stable heap selection uses this BM25 order to break composite score ties.
-        sql = f"""
-            SELECT doc_id, content, raw_content, category, scope_user, scope_agent,
-                   created_at, confidence, source, fact_json,
-                   bm25(memory_fts) AS bm25_score
+        # Phase 1: stream only lightweight scalar columns (rowid, bm25, confidence,
+        # created_at) so rejected rows never materialize content/raw_content/fact_json
+        # or trigger a full-row SQLite temp B-tree sort. The heap key
+        # (composite_score, -bm25_raw, -rowid) preserves exact BM25 + insertion-order
+        # tie breaking.
+        score_sql = f"""
+            SELECT rowid, bm25(memory_fts), confidence, created_at
             FROM memory_fts
             WHERE {where_clause}
-            ORDER BY bm25_score
         """
 
         matched_count = 0
+        now = datetime.now(UTC)
+        decay_cache: dict[str, tuple[float, int]] = {}
+        debug_enabled = logger.isEnabledFor(logging.DEBUG)
+        custom_scorer = type(self)._compute_final_score is not FTS5Retrieval._compute_final_score
 
-        def score_matches(cursor: sqlite3.Cursor) -> Iterator[tuple[float, sqlite3.Row]]:
+        def score_matches(rows_cur) -> Iterator[tuple[tuple[float, float, int], int, float]]:
             nonlocal matched_count
-            for row in cursor:
+            for rowid, bm25_raw, confidence, created_at in rows_cur:
                 matched_count += 1
-                score = self._compute_final_score(bm25_score=-row["bm25_score"], confidence=row["confidence"], created_at=row["created_at"])
-                yield score, row
+                bm25_pos = -bm25_raw
+                if custom_scorer:
+                    score = self._compute_final_score(bm25_score=bm25_pos, confidence=confidence, created_at=created_at)
+                else:
+                    time_decay, age_days = _compute_time_decay(created_at, now, decay_cache)
+                    score = bm25_pos * time_decay if time_decay >= 0.0 else bm25_pos
+                    try:
+                        normalized_confidence = float(confidence)
+                        if not math.isfinite(normalized_confidence):
+                            raise ValueError
+                    except (TypeError, ValueError):
+                        normalized_confidence = 0.5
+                    score += normalized_confidence * _CONFIDENCE_WEIGHT
+                    if debug_enabled:
+                        logger.debug(
+                            "_compute_final_score: bm25_in=%.4f time_decay=%s age_days=%s conf=%.2f -> final=%.4f",
+                            bm25_pos,
+                            time_decay,
+                            age_days,
+                            normalized_confidence,
+                            score,
+                        )
+                yield (score, bm25_pos, -rowid), rowid, bm25_pos
 
+        winners: list[tuple[tuple[float, float, int], int, float]] = []
+        hydrated: dict[int, tuple[Any, ...]] = {}
         with self._lock:
             try:
-                # Hold the shared connection lock through cursor iteration and
-                # composite scoring of every match. The heap bounds retained
-                # rows, while lock time grows with the match count.
-                with closing(self._conn.execute(sql, params)) as cursor:
-                    cursor.row_factory = sqlite3.Row
-                    rows = heapq.nlargest(top_k, score_matches(cursor), key=lambda item: item[0])
+                # Hold the shared connection lock through scalar row iteration
+                # and top-k hydration.
+                with closing(self._conn.execute(score_sql, params)) as rows_cur:
+                    winners = heapq.nlargest(top_k, score_matches(rows_cur), key=lambda item: item[0])
+                if winners:
+                    winner_rowids = [rowid for _, rowid, _ in winners]
+                    placeholders = ",".join("?" for _ in winner_rowids)
+                    hydrate_sql = f"""
+                        SELECT rowid, doc_id, content, raw_content, category, scope_user, scope_agent,
+                               created_at, confidence, source, fact_json
+                        FROM memory_fts
+                        WHERE rowid IN ({placeholders})
+                    """
+                    with closing(self._conn.execute(hydrate_sql, winner_rowids)) as hydrate_cur:
+                        for row in hydrate_cur:
+                            hydrated[row[0]] = row
             except sqlite3.OperationalError as e:
                 # Only a malformed MATCH expression may downgrade to the tokenized
                 # retry. A locked, broken, or drifted index must not masquerade as
@@ -581,19 +666,22 @@ class FTS5Retrieval:
                 raise
 
         results: list[dict[str, Any]] = []
-        for score, row in rows:
+        for (score, _, _), rowid, bm25_pos in winners:
+            row = hydrated.get(rowid)
+            if row is None:
+                continue
             (
+                _rowid,
                 doc_id,
                 indexed_content,
                 raw_content,
                 cat,
-                s_user,
-                s_agent,
+                _s_user,
+                _s_agent,
                 created_at,
                 confidence,
                 source,
                 fact_json,
-                bm25_score,
             ) = row
 
             fact: dict[str, Any] = {}
@@ -607,23 +695,25 @@ class FTS5Retrieval:
             fact.setdefault("id", doc_id)
             fact.setdefault("content", raw_content if raw_content is not None else indexed_content)
             fact.setdefault("category", cat)
-            fact.setdefault("confidence", confidence)
+            if fact.get("confidence") is None:
+                fact["confidence"] = confidence
             fact.setdefault("createdAt", created_at)
             fact.setdefault("source", source if source is not None else "fts5")
             fact["score"] = score
-            fact["bm25_score"] = -bm25_score
+            fact["bm25_score"] = bm25_pos
             results.append(fact)
 
-        logger.debug(
-            "FTS5 composite top-k: fts5_query=%r scope_user=%r scope_agent=%r category=%r matched=%d retained=%d bm25=%s",
-            fts5_query,
-            scope_user,
-            scope_agent,
-            category,
-            matched_count,
-            len(rows),
-            [(r["id"], r["bm25_score"]) for r in results[:10]],
-        )
+        if debug_enabled:
+            logger.debug(
+                "FTS5 composite top-k: fts5_query=%r scope_user=%r scope_agent=%r category=%r matched=%d retained=%d bm25=%s",
+                fts5_query,
+                scope_user,
+                scope_agent,
+                category,
+                matched_count,
+                len(results),
+                [(r["id"], r["bm25_score"]) for r in results[:10]],
+            )
 
         return results
 
@@ -640,15 +730,9 @@ class FTS5Retrieval:
         dict, so here we treat it as positive relevance magnitude.
         """
         score = bm25_score
-
-        try:
-            dt = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
-            age_days = (datetime.now(UTC) - dt).days
-            time_decay = 1.0 if age_days < 30 else math.exp(-0.01 * (age_days - 30))
+        time_decay, age_days = _compute_time_decay(created_at, datetime.now(UTC))
+        if time_decay >= 0.0:
             score *= time_decay
-        except (AttributeError, ValueError, TypeError):
-            time_decay = -1.0  # sentinel for "unparseable" → skipped decay
-            age_days = -1
 
         try:
             normalized_confidence = float(confidence)
@@ -791,29 +875,29 @@ class FTS5RetrievalAdapter:
             raise ValueError("retrieval category filter must be a string")
 
         results: list[dict[str, Any]] = []
-        per_scope_limit = top_k * 4
-        for scope in scopes:
-            scope_user, scope_agent = _scope_key(scope)
-            for candidate in self._engine.search(
-                query,
-                scope_user=scope_user,
-                scope_agent=scope_agent,
-                category=category,
-                top_k=per_scope_limit,
-            ):
-                fact = dict(candidate)
-                score = float(fact.pop("score", 0.0))
-                bm25_score = float(fact.pop("bm25_score", 0.0))
-                if any(fact.get(key) != value for key, value in filters.items()):
-                    continue
-                results.append(
-                    {
-                        "fact": fact,
-                        "score": score,
-                        "matchType": "fts5",
-                        "retrieval": {"bm25": bm25_score},
-                    }
-                )
+        encoded_scopes = [_scope_key(scope) for scope in scopes]
+        if not encoded_scopes:
+            return []
+        per_scope_limit = top_k * len(encoded_scopes) * 4
+        for candidate in self._engine.search(
+            query,
+            scopes=encoded_scopes,
+            category=category,
+            top_k=per_scope_limit,
+        ):
+            fact = dict(candidate)
+            score = float(fact.pop("score", 0.0))
+            bm25_score = float(fact.pop("bm25_score", 0.0))
+            if any(fact.get(key) != value for key, value in filters.items()):
+                continue
+            results.append(
+                {
+                    "fact": fact,
+                    "score": score,
+                    "matchType": "fts5",
+                    "retrieval": {"bm25": bm25_score},
+                }
+            )
 
         results.sort(key=lambda result: result["score"], reverse=True)
         return results[:top_k]
