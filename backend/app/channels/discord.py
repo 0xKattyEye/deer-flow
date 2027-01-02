@@ -1295,7 +1295,11 @@ class DiscordChannel(Channel):
             headers["Authorization"] = f"Bot {token}"
         chunks: list[bytes] = []
         total = 0
-        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0)) as client:
+        # Load TLS trust off the shared event loop before constructing the
+        # client so CA-bundle filesystem I/O never stalls other coroutines and
+        # cancellation mid-setup cannot leak an unclosed client.
+        verify = await asyncio.to_thread(httpx.create_ssl_context)
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0), verify=verify) as client:
             async with client.stream("GET", url, headers=headers) as response:
                 response.raise_for_status()
                 encoding = (response.headers.get("content-encoding") or "").strip().lower()
