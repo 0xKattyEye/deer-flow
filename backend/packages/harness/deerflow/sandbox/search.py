@@ -1,5 +1,6 @@
 import errno
 import fnmatch
+import functools
 import os
 import posixpath
 import re
@@ -277,6 +278,120 @@ def should_ignore_path_under_root(path: str, root: str, *, glob: str | None = No
     return should_ignore_path(path_clean, rules=rules)
 
 
+@dataclass(frozen=True)
+class _CompiledGlobPattern:
+    """Pre-compiled glob matcher with prefix-pruning metadata for directory walks."""
+
+    is_empty: bool
+    basename_match: Callable[[str], bool] | None
+    # ``None`` denotes a ``**`` wildcard segment; every other entry is a
+    # pre-compiled ``re.Pattern.match`` callable for that single path segment.
+    segment_matchers: tuple[Callable[[str], bool] | None, ...]
+    # Index of the first ``**`` segment, or len(segment_matchers) when no ``**``
+    # exists. Segments before ``first_doublestar`` are anchored from depth 0, so
+    # directories whose prefix fails to match them cannot contain any match.
+    first_doublestar: int
+    trailing_doublestar_only: bool
+    match_parts: Callable[[tuple[str, ...]], bool]
+    match_path: Callable[[str], bool]
+
+
+@functools.lru_cache(maxsize=256)
+def _compile_glob_pattern(pattern: str) -> _CompiledGlobPattern:
+    if "/" not in pattern:
+        if not PurePosixPath(pattern).parts:
+
+            def match_empty_path(rel_path: str) -> bool:
+                return PurePosixPath(rel_path).match(pattern)
+
+            return _CompiledGlobPattern(
+                is_empty=True,
+                basename_match=None,
+                segment_matchers=(),
+                first_doublestar=0,
+                trailing_doublestar_only=False,
+                match_parts=lambda _parts: False,
+                match_path=match_empty_path,
+            )
+        basename_match = re.compile(fnmatch.translate(pattern)).match
+
+        def match_basename_parts(path_parts: tuple[str, ...]) -> bool:
+            name = path_parts[-1] if path_parts else ""
+            return basename_match(name) is not None
+
+        def match_basename_path(rel_path: str) -> bool:
+            if "/" not in rel_path and rel_path not in ("", "."):
+                return basename_match(rel_path) is not None
+            path = PurePosixPath(rel_path)
+            if not path.parts or path.root:
+                return path.match(pattern)
+            return basename_match(path.parts[-1]) is not None
+
+        return _CompiledGlobPattern(
+            is_empty=False,
+            basename_match=basename_match,
+            segment_matchers=(basename_match,),
+            first_doublestar=1,
+            trailing_doublestar_only=False,
+            match_parts=match_basename_parts,
+            match_path=match_basename_path,
+        )
+
+    parts = PurePosixPath(pattern).parts
+    # Collapse consecutive ``**`` segments once so matching stays minimal.
+    collapsed_parts: list[str] = []
+    for part in parts:
+        if part == "**" and collapsed_parts and collapsed_parts[-1] == "**":
+            continue
+        collapsed_parts.append(part)
+    segment_matchers: tuple[Callable[[str], bool] | None, ...] = tuple(None if part == "**" else re.compile(fnmatch.translate(part)).match for part in collapsed_parts)
+    first_doublestar = next((idx for idx, matcher in enumerate(segment_matchers) if matcher is None), len(segment_matchers))
+    trailing_doublestar_only = first_doublestar == len(segment_matchers) - 1
+
+    if first_doublestar == len(segment_matchers):
+        expected_len = len(segment_matchers)
+
+        def match_fixed_parts(path_parts: tuple[str, ...]) -> bool:
+            if len(path_parts) != expected_len:
+                return False
+            return all(matcher(segment) is not None for matcher, segment in zip(segment_matchers, path_parts))
+
+        match_parts_fn = match_fixed_parts
+    else:
+
+        def match_doublestar_parts(path_parts: tuple[str, ...]) -> bool:
+            reachable = {0}
+            for idx, matcher in enumerate(segment_matchers):
+                if matcher is None:
+                    reachable = set(range(min(reachable), len(path_parts) + 1))
+                else:
+                    reachable = {i + 1 for i in reachable if i < len(path_parts) and matcher(path_parts[i]) is not None}
+                if not reachable:
+                    return False
+            return len(path_parts) in reachable
+
+        match_parts_fn = match_doublestar_parts
+
+    def match_anchored_path(rel_path: str) -> bool:
+        if "/" in rel_path and "//" not in rel_path and not rel_path.startswith(("/", ".")) and "/." not in rel_path:
+            parts_tuple = tuple(rel_path.rstrip("/").split("/"))
+        else:
+            parts_tuple = tuple(PurePosixPath(rel_path).parts)
+        if not parts_tuple:
+            return False
+        return match_parts_fn(parts_tuple)
+
+    return _CompiledGlobPattern(
+        is_empty=False,
+        basename_match=None,
+        segment_matchers=segment_matchers,
+        first_doublestar=first_doublestar,
+        trailing_doublestar_only=trailing_doublestar_only,
+        match_parts=match_parts_fn,
+        match_path=match_anchored_path,
+    )
+
+
 def path_matches(pattern: str, rel_path: str) -> bool:
     """Match ``rel_path`` (relative to the search root) against a glob pattern.
 
@@ -286,9 +401,7 @@ def path_matches(pattern: str, rel_path: str) -> bool:
     ``PurePosixPath.match`` is not used for these: it matches from the right
     and treats ``**`` as a single-segment ``*``.
     """
-    if "/" not in pattern:
-        return PurePosixPath(rel_path).match(pattern)
-    return _match_segments(PurePosixPath(pattern).parts, PurePosixPath(rel_path).parts)
+    return _compile_glob_pattern(pattern).match_path(rel_path)
 
 
 def truncate_line(line: str, max_chars: int = DEFAULT_LINE_SUMMARY_LENGTH) -> str:
@@ -321,7 +434,33 @@ def find_glob_matches(
     if not root.is_dir():
         raise NotADirectoryError(root)
 
+    compiled = _compile_glob_pattern(pattern)
+    if compiled.is_empty:
+        # Preserve PurePosixPath.match("")/PurePosixPath.match(".") ValueError contract.
+        PurePosixPath("").match(pattern)
     rules = ignore_rules_for(root, glob=pattern, user_data=user_data)
+    basename_match = compiled.basename_match
+    segment_matchers = compiled.segment_matchers
+    first_doublestar = compiled.first_doublestar
+    has_doublestar = first_doublestar < len(segment_matchers)
+    trailing_doublestar_only = compiled.trailing_doublestar_only
+    expected_len = len(segment_matchers)
+    prefix_matchers = segment_matchers[:first_doublestar]
+    fixed_leaf_matcher = None if has_doublestar else segment_matchers[-1]
+    match_parts = compiled.match_parts
+
+    virtual_prefix_parts: tuple[str, ...] = tuple(PurePosixPath(relative_prefix).parts) if relative_prefix else ()
+    prefix_depth = len(virtual_prefix_parts)
+    if basename_match is None and prefix_depth:
+        # ``relative_prefix`` is prepended to every candidate path before matching
+        # anchored patterns (e.g. virtual-mount search under /mnt/skills). Validate
+        # the fixed prefix once before walking so mismatched mounts return early.
+        for idx in range(min(prefix_depth, first_doublestar)):
+            matcher = prefix_matchers[idx]
+            if matcher is not None and matcher(virtual_prefix_parts[idx]) is None:
+                return matches, False
+        if not has_doublestar and prefix_depth >= expected_len:
+            return matches, False
 
     def handle_walk_error(error: OSError) -> None:
         # Entries may disappear or change type during enumeration. Other
@@ -332,29 +471,69 @@ def find_glob_matches(
 
     for current_root, dirs, files in os.walk(root, onerror=handle_walk_error):
         dirs[:] = [name for name in dirs if not rules.should_ignore(name)]
-        # root is already resolved; os.walk builds current_root by joining under root,
-        # so relative_to() works without an extra stat()/resolve() per directory.
-        rel_dir = Path(current_root).relative_to(root)
 
+        if basename_match is not None:
+            if include_dirs:
+                for name in dirs:
+                    if basename_match(name) is not None:
+                        matches.append(os.path.join(current_root, name))
+                        if len(matches) >= max_results:
+                            truncated = True
+                            return matches, truncated
+            for name in files:
+                if rules.should_ignore(name):
+                    continue
+                if basename_match(name) is not None:
+                    matches.append(os.path.join(current_root, name))
+                    if len(matches) >= max_results:
+                        truncated = True
+                        return matches, truncated
+            continue
+
+        rel_dir_name = os.path.relpath(current_root, root)
+        rel_dir_parts: tuple[str, ...] = () if rel_dir_name == "." else tuple(rel_dir_name.split(os.sep))
+        depth = len(rel_dir_parts)
+        # Anchored pattern (contains "/").
+        child_depth = prefix_depth + depth + 1
         if include_dirs:
             for name in dirs:
-                rel_path = (rel_dir / name).as_posix()
-                if relative_prefix:
-                    rel_path = f"{relative_prefix}/{rel_path}"
-                if path_matches(pattern, rel_path):
-                    matches.append(str(Path(current_root) / name))
+                if not has_doublestar and child_depth > expected_len:
+                    continue
+                if child_depth <= first_doublestar:
+                    prefix_matcher = prefix_matchers[child_depth - 1]
+                    if prefix_matcher is not None and prefix_matcher(name) is None:
+                        continue
+                if trailing_doublestar_only and child_depth > first_doublestar:
+                    matches.append(os.path.join(current_root, name))
+                    if len(matches) >= max_results:
+                        truncated = True
+                        return matches, truncated
+                    continue
+                if match_parts((*virtual_prefix_parts, *rel_dir_parts, name)):
+                    matches.append(os.path.join(current_root, name))
                     if len(matches) >= max_results:
                         truncated = True
                         return matches, truncated
 
+        if (has_doublestar and child_depth > first_doublestar) or (not has_doublestar and child_depth >= expected_len):
+            if not has_doublestar:
+                dirs[:] = []
+        else:
+            prefix_matcher = prefix_matchers[child_depth - 1]
+            if prefix_matcher is not None:
+                dirs[:] = [name for name in dirs if prefix_matcher(name) is not None]
+
         for name in files:
             if rules.should_ignore(name):
                 continue
-            rel_path = (rel_dir / name).as_posix()
-            if relative_prefix:
-                rel_path = f"{relative_prefix}/{rel_path}"
-            if path_matches(pattern, rel_path):
-                matches.append(str(Path(current_root) / name))
+            if fixed_leaf_matcher is not None:
+                if child_depth == expected_len and fixed_leaf_matcher(name) is not None:
+                    matches.append(os.path.join(current_root, name))
+                    if len(matches) >= max_results:
+                        truncated = True
+                        return matches, truncated
+            elif child_depth > first_doublestar and (trailing_doublestar_only or match_parts((*virtual_prefix_parts, *rel_dir_parts, name))):
+                matches.append(os.path.join(current_root, name))
                 if len(matches) >= max_results:
                     truncated = True
                     return matches, truncated

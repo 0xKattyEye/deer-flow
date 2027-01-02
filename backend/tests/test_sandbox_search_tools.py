@@ -15,7 +15,7 @@ from deerflow.community.aio_sandbox.aio_sandbox import AioSandbox
 from deerflow.config.paths import Paths
 from deerflow.sandbox.exceptions import RegexSearchTimeoutError
 from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
-from deerflow.sandbox.search import DEFAULT_MAX_FILE_SIZE_BYTES, GrepMatch, find_glob_matches, find_grep_matches
+from deerflow.sandbox.search import DEFAULT_MAX_FILE_SIZE_BYTES, GrepMatch, find_glob_matches, find_grep_matches, path_matches
 from deerflow.sandbox.tools import glob_tool, grep_tool, ls_tool
 
 
@@ -1251,6 +1251,101 @@ def test_find_grep_matches_skips_symlink_outside_root(tmp_path) -> None:
 
     assert matches == []
     assert truncated is False
+
+
+@pytest.mark.parametrize(
+    "pattern,rel_path,expected",
+    [
+        ("*.py", "pkg/mod.py", True),
+        ("*.py", "pkg/.env.py", True),
+        ("*.py", "pkg/mod.txt", False),
+        ("*.py", "", False),
+        ("*", "", False),
+        ("*", "/", False),
+        ("file_[ab].txt", "dir/file_a.txt", True),
+        ("file_[ab].txt", "dir/file_c.txt", False),
+        ("file_[!a].txt", "dir/file_b.txt", True),
+        ("src/*.py", "src/app.py", True),
+        ("src/*.py", "src/nested/app.py", False),
+        ("src/**/*.py", "src/app.py", True),
+        ("src/**/*.py", "src/nested/app.py", True),
+        ("src/**/**/app.py", "src/a/b/app.py", True),
+        ("**/app.py", "app.py", True),
+        ("**/app.py", "src/a/app.py", True),
+        ("**/a/**", "a/b/c", True),
+        ("a/**/b/**/c", "a/b/c", True),
+        ("a/**/b/**/c", "a/x/b/y/b/z/c", True),
+        ("src/*.py", "./src/app.py", True),
+        ("src/*.py", "src//app.py", True),
+    ],
+)
+def test_path_matches_compiled_parity_across_patterns(pattern: str, rel_path: str, expected: bool) -> None:
+    assert path_matches(pattern, rel_path) is expected
+
+
+@pytest.mark.parametrize("pattern", ["", "."])
+def test_path_matches_empty_pattern_raises_value_error(pattern: str) -> None:
+    with pytest.raises(ValueError, match="empty pattern"):
+        path_matches(pattern, "file.py")
+
+
+def test_find_glob_matches_respects_relative_prefix_for_anchored_patterns(tmp_path: Path) -> None:
+    mount_root = tmp_path / "mount_public"
+    mount_root.mkdir()
+    target = mount_root / "demo.py"
+    target.write_text("x = 1\n", encoding="utf-8")
+    (mount_root / "notes.txt").write_text("x\n", encoding="utf-8")
+
+    matched, truncated = find_glob_matches(mount_root, "public/*.py", relative_prefix="public")
+    assert matched == [str(target)]
+    assert truncated is False
+
+    missed, truncated_miss = find_glob_matches(mount_root, "other/*.py", relative_prefix="public")
+    assert missed == []
+    assert truncated_miss is False
+
+    nested = mount_root / "nested"
+    nested.mkdir()
+    nested_target = nested / "helper.py"
+    nested_target.write_text("x = 1\n", encoding="utf-8")
+    matched_nested, truncated_nested = find_glob_matches(mount_root, "public/nested/*.py", relative_prefix="public")
+    assert matched_nested == [str(nested_target)]
+    assert truncated_nested is False
+
+
+def test_find_glob_matches_prunes_unrelated_prefix_subtrees(tmp_path: Path, monkeypatch) -> None:
+    pkg_sub = tmp_path / "pkg" / "sub"
+    other_sub = tmp_path / "unrelated" / "sub"
+    pkg_sub.mkdir(parents=True)
+    other_sub.mkdir(parents=True)
+    wanted = pkg_sub / "match.py"
+    wanted.write_text("x = 1\n", encoding="utf-8")
+    (other_sub / "ignored_by_prefix.py").write_text("x = 1\n", encoding="utf-8")
+
+    visited_dirs: list[str] = []
+    real_walk = os.walk
+
+    def tracking_walk(*args, **kwargs):
+        for current_root, dirs, files in real_walk(*args, **kwargs):
+            visited_dirs.append(Path(current_root).relative_to(tmp_path.resolve()).as_posix())
+            yield current_root, dirs, files
+
+    monkeypatch.setattr("deerflow.sandbox.search.os.walk", tracking_walk)
+
+    assert find_glob_matches(tmp_path, "pkg/sub/*.py") == ([str(wanted)], False)
+    assert visited_dirs == [".", "pkg", "pkg/sub"]
+
+    visited_dirs.clear()
+    assert find_glob_matches(tmp_path, "pkg/**/*.py") == ([str(wanted)], False)
+    assert visited_dirs == [".", "pkg", "pkg/sub"]
+
+    visited_dirs.clear()
+    assert find_glob_matches(tmp_path, "pkg/sub", include_dirs=True) == ([str(pkg_sub)], False)
+    assert visited_dirs == [".", "pkg"]
+
+    visited_dirs.clear()
+    assert find_glob_matches(tmp_path, "**/*.py") == ([str(other_sub / "ignored_by_prefix.py"), str(wanted)], False)
+    assert "unrelated" in visited_dirs
 
 
 def test_glob_tool_honors_smaller_requested_max_results(tmp_path, monkeypatch) -> None:
