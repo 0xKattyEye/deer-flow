@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import os
 import re
 import ssl
@@ -7,7 +8,7 @@ import time
 import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, quote, quote_plus, urlsplit
 
 import httpx
 import jwt
@@ -812,6 +813,97 @@ async def test_oidc_exchange_code_wraps_malformed_token_response(body):
             await service.exchange_code(_metadata(), "deer-flow", "secret", "code", "https://app.example.com/callback")
     finally:
         await service.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "client_id,client_secret",
+    [
+        ("deer-flow", "s3cr3t"),
+        ("client:id+1/2=3", "sec:ret+with/slash=and space%20"),
+        ("app~name_1.2-3", "p@ss!word&?#"),
+    ],
+    ids=["plain", "reserved-chars", "sub-delims"],
+)
+async def test_oidc_exchange_code_client_secret_basic_follows_rfc6749(client_id, client_secret):
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json={"access_token": "tok", "id_token": "id"})
+
+    service = OIDCService()
+    service._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        result = await service.exchange_code(
+            _metadata(),
+            client_id=client_id,
+            client_secret=client_secret,
+            code="auth-code-1",
+            redirect_uri="https://app.example.com/callback",
+            code_verifier="verifier-1",
+            auth_method="client_secret_basic",
+        )
+    finally:
+        await service.close()
+
+    assert result == {"access_token": "tok", "id_token": "id"}
+    assert len(captured) == 1
+    req = captured[0]
+    auth_header = req.headers.get("authorization")
+    assert auth_header is not None and auth_header.startswith("Basic ")
+    expected_creds = base64.b64encode(f"{quote_plus(client_id)}:{quote_plus(client_secret)}".encode()).decode("ascii")
+    assert auth_header == f"Basic {expected_creds}"
+
+    form = parse_qs(req.content.decode("utf-8"))
+    assert "client_id" not in form
+    assert "client_secret" not in form
+    assert form["grant_type"] == ["authorization_code"]
+    assert form["code"] == ["auth-code-1"]
+    assert form["redirect_uri"] == ["https://app.example.com/callback"]
+    assert form["code_verifier"] == ["verifier-1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "auth_method,client_secret,expect_secret_in_body,expect_client_id_in_body,expect_basic",
+    [
+        ("client_secret_post", "post+secret/1=2", True, True, False),
+        ("none", None, False, True, False),
+        ("client_secret_basic", None, False, True, False),
+        ("client_secret_basic", "", False, True, False),
+    ],
+    ids=["post", "none", "basic-without-secret", "basic-empty-secret"],
+)
+async def test_oidc_exchange_code_non_basic_auth_methods(auth_method, client_secret, expect_secret_in_body, expect_client_id_in_body, expect_basic):
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json={"access_token": "tok", "id_token": "id"})
+
+    service = OIDCService()
+    service._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        await service.exchange_code(
+            _metadata(),
+            client_id="deer-flow",
+            client_secret=client_secret,
+            code="auth-code-2",
+            redirect_uri="https://app.example.com/callback",
+            auth_method=auth_method,
+        )
+    finally:
+        await service.close()
+
+    assert len(captured) == 1
+    req = captured[0]
+    assert ("authorization" in req.headers) is expect_basic
+    form = parse_qs(req.content.decode("utf-8"))
+    assert ("client_id" in form) is expect_client_id_in_body
+    assert ("client_secret" in form) is expect_secret_in_body
+    if expect_secret_in_body:
+        assert form["client_secret"] == [client_secret]
 
 
 @pytest.mark.asyncio

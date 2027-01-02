@@ -7,11 +7,12 @@ generation, token exchange, ID token validation, and userinfo retrieval.
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import time
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlencode, urlsplit, urlunsplit
+from urllib.parse import quote_plus, urlencode, urlsplit, urlunsplit
 
 import httpx
 import jwt
@@ -251,7 +252,6 @@ class OIDCService:
             "grant_type": "authorization_code",
             "code": code,
             "redirect_uri": redirect_uri,
-            "client_id": client_id,
         }
         if code_verifier:
             data["code_verifier"] = code_verifier
@@ -259,12 +259,16 @@ class OIDCService:
         headers: dict[str, str] = {"Accept": "application/json"}
 
         if auth_method == "client_secret_basic" and client_secret:
-            import base64
-
-            creds = base64.b64encode(f"{client_id}:{client_secret}".encode()).decode("ascii")
+            # RFC 6749 §2.3.1: form-encode client_id and client_secret before
+            # Base64-encoding HTTP Basic credentials. RFC 6749 §2.3 forbids
+            # sending multiple client authentication mechanisms in one request,
+            # so omit client_id from the form body when sending Basic auth.
+            creds = base64.b64encode(f"{quote_plus(client_id)}:{quote_plus(client_secret)}".encode()).decode("ascii")
             headers["Authorization"] = f"Basic {creds}"
-        elif auth_method == "client_secret_post" and client_secret:
-            data["client_secret"] = client_secret
+        else:
+            data["client_id"] = client_id
+            if auth_method == "client_secret_post" and client_secret:
+                data["client_secret"] = client_secret
 
         client = await self._get_http()
         try:
